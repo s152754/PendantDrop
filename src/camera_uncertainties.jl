@@ -51,6 +51,200 @@ function _coerce_camera_matrix(Kmat)
 end
 
 """
+Compute grouped intrinsic and fixed-corner pose sensitivities.
+
+For each intrinsic group, a covariance eigenvector is scaled to unit 1σ and
+used for both the exact pose-fixed Jacobian result and a central ±1σ check.
+The pose-refitted variant re-solves OpenCV solvePnP for each central ±1σ
+intrinsic draw while keeping the fitted ArUco corners unchanged.
+"""
+function grouped_camera_sensitivity(
+    jacobians,
+    normals::AbstractMatrix,
+    u::AbstractVector,
+    v::AbstractVector,
+    intrinsics::AbstractVector,
+    Σ_intrinsics::AbstractMatrix,
+    Σ_fixed_pose::AbstractMatrix,
+    corners_px::AbstractMatrix,
+    K_nominal::AbstractMatrix,
+    dist_nominal::AbstractVector,
+    R_mean::AbstractMatrix,
+    t_mean::AbstractVector,
+    R_rel::AbstractMatrix,
+    t_rel::AbstractVector,
+    marker_length_mm::Real;
+    plane_coordinate::Real = 0.0,
+)
+    n = length(u)
+    size(normals) == (n, 2) ||
+        throw(ArgumentError("Normals must have size (length(u), 2)."))
+    size(Σ_intrinsics) == (9, 9) ||
+        throw(ArgumentError("Σ_intrinsics must be 9×9."))
+    size(Σ_fixed_pose) == (6, 6) ||
+        throw(ArgumentError("Σ_fixed_pose must be 6×6."))
+    size(corners_px) == (4, 2) ||
+        throw(ArgumentError("corners_px must be 4×2."))
+    size(jacobians.J_intrinsics) == (2n, 9) ||
+        throw(ArgumentError("J_intrinsics has the wrong size."))
+    size(jacobians.J_extrinsics) == (2n, 6) ||
+        throw(ArgumentError("J_extrinsics has the wrong size."))
+
+    groups = [
+        ("focal_length", [1, 2]),
+        ("cx", [3]),
+        ("cy", [4]),
+        ("radial_distortion", [5, 6, 9]),
+        ("tangential_distortion", [7, 8]),
+    ]
+
+    reference_parameters = vcat(Float64.(intrinsics), zeros(6), 0.0)
+    pixels = reduce(vcat, ([u[i], v[i]] for i in eachindex(u, v)))
+
+    py"""
+import cv2
+import numpy as np
+
+corners = np.asarray($corners_px, dtype=np.float64).reshape(4, 2)
+marker_length = float($marker_length_mm)
+obj_points = np.array([
+    [-marker_length/2, marker_length/2, 0],
+    [ marker_length/2, marker_length/2, 0],
+    [ marker_length/2,-marker_length/2, 0],
+    [-marker_length/2,-marker_length/2, 0],
+], dtype=np.float64)
+
+def refit_pose(phi):
+    K = np.array([
+        [phi[0], 0.0, phi[2]],
+        [0.0, phi[1], phi[3]],
+        [0.0, 0.0, 1.0],
+    ], dtype=np.float64)
+    dist = np.asarray(phi[4:9], dtype=np.float64)
+    success, rvec, tvec = cv2.solvePnP(obj_points, corners, K, dist)
+    if not success:
+        raise RuntimeError("solvePnP failed for grouped sensitivity")
+    R, _ = cv2.Rodrigues(rvec)
+    result = (R.tolist(), tvec.reshape(-1).tolist())
+    return result
+"""
+
+    rows = NamedTuple[]
+    for (source, indices) in groups
+        Σ_group = Matrix{Float64}(Σ_intrinsics[indices, indices])
+        decomposition = eigen(Symmetric(Σ_group))
+        largest = argmax(decomposition.values)
+        direction_group = sqrt(max(decomposition.values[largest], 0.0)) *
+                          decomposition.vectors[:, largest]
+        direction = zeros(Float64, 9)
+        direction[indices] .= direction_group
+
+        exact_normal = Vector{Float64}(undef, n)
+        for i in 1:n
+            exact_normal[i] = dot(
+                normals[i, :],
+                jacobians.J_intrinsics[2i-1:2i, :] * direction,
+            )
+        end
+        exact_displacement_um = 1000 .* exact_normal
+
+        plus_parameters = Float64.(intrinsics) .+ direction
+        minus_parameters = Float64.(intrinsics) .- direction
+
+        plus_r, plus_z = inverse_project_camtodrop(
+            u, v, vcat(plus_parameters, zeros(6), 0.0),
+            R_mean, t_mean, R_rel, t_rel;
+            plane_coordinate=plane_coordinate,
+            reference_parameters=reference_parameters,
+            reference_pixels=pixels,
+        )
+        minus_r, minus_z = inverse_project_camtodrop(
+            u, v, vcat(minus_parameters, zeros(6), 0.0),
+            R_mean, t_mean, R_rel, t_rel;
+            plane_coordinate=plane_coordinate,
+            reference_parameters=reference_parameters,
+            reference_pixels=pixels,
+        )
+        fixed_finite_normal = Vector{Float64}(undef, n)
+        for i in 1:n
+            dr = plus_r[i] - minus_r[i]
+            dz = plus_z[i] - minus_z[i]
+            fixed_finite_normal[i] = 500 .* (
+                dr * normals[i, 1] + dz * normals[i, 2]
+            )
+        end
+        fixed_check_b = sqrt(mean(abs2.(fixed_finite_normal))) /
+                        max(sqrt(mean(abs2.(exact_displacement_um))), eps(Float64))
+
+        py"""
+plus_phi = $plus_parameters
+minus_phi = $minus_parameters
+plus_pose = refit_pose(plus_phi)
+minus_pose = refit_pose(minus_phi)
+result = (plus_pose, minus_pose)
+"""
+        plus_pose, minus_pose = py"result"
+        R_plus = Matrix{Float64}(plus_pose[1])
+        t_plus = Float64.(vec(plus_pose[2]))
+        R_minus = Matrix{Float64}(minus_pose[1])
+        t_minus = Float64.(vec(minus_pose[2]))
+        δ_plus = vcat(rotation_log(transpose(R_mean) * R_plus),
+                      t_plus .- t_mean)
+        δ_minus = vcat(rotation_log(transpose(R_mean) * R_minus),
+                       t_minus .- t_mean)
+        plus_contour = sample_inverse_contour(
+            u, v, plus_parameters, δ_plus, 0.0,
+            R_mean, t_mean, R_rel, t_rel;
+            plane_coordinate=plane_coordinate,
+        )
+        minus_contour = sample_inverse_contour(
+            u, v, minus_parameters, δ_minus, 0.0,
+            R_mean, t_mean, R_rel, t_rel;
+            plane_coordinate=plane_coordinate,
+        )
+        plus_r, plus_z = unstack_rz(plus_contour)
+        minus_r, minus_z = unstack_rz(minus_contour)
+        refitted_signed_normal = Vector{Float64}(undef, n)
+        for i in 1:n
+            dr = plus_r[i] - minus_r[i]
+            dz = plus_z[i] - minus_z[i]
+            refitted_signed_normal[i] = 500 .* (
+                dr * normals[i, 1] + dz * normals[i, 2]
+            )
+        end
+
+        push!(rows, (
+            source=source,
+            pose_fixed_mean_um=mean(abs.(exact_displacement_um)),
+            pose_fixed_min_um=minimum(exact_displacement_um),
+            pose_fixed_max_um=maximum(exact_displacement_um),
+            pose_refitted_mean_um=mean(abs.(refitted_signed_normal)),
+            pose_refitted_min_um=minimum(refitted_signed_normal),
+            pose_refitted_max_um=maximum(refitted_signed_normal),
+            pose_fixed_check_b=fixed_check_b,
+        ))
+    end
+
+    corner_sigma = normal_sigmas(
+        jacobians.J_extrinsics * Σ_fixed_pose *
+        transpose(jacobians.J_extrinsics),
+        normals,
+    )
+    push!(rows, (
+        source="aruco_corner_noise",
+        pose_fixed_mean_um=0.0,
+        pose_fixed_min_um=0.0,
+        pose_fixed_max_um=0.0,
+        pose_refitted_mean_um=1000 * mean(corner_sigma),
+        pose_refitted_min_um=1000 * minimum(corner_sigma),
+        pose_refitted_max_um=1000 * maximum(corner_sigma),
+        pose_fixed_check_b=NaN,
+    ))
+
+    return rows
+end
+
+"""
 Convert distortion coefficients to a flat `Float64` vector.
 
 input:
@@ -1486,6 +1680,152 @@ function apex_radius_measure(r::AbstractVector{<:Real}, z::AbstractVector{<:Real
     coefficient = design \ Float64.(z[indices])
     curvature = abs(coefficient[2])
     return curvature > eps(Float64) ? 1 / (2curvature) : Inf
+end
+
+"""
+Compute per-parameter 1σ contour sensitivity from the inverse-projection Jacobians.
+
+The first nine parameters are intrinsics and the next six are right-perturbation
+extrinsics. Normal displacement is projected onto the contour normals. Correlations
+between parameters are deliberately ignored; the returned contributions therefore
+do not add to the joint covariance uncertainty.
+"""
+function camera_parameter_sensitivity(
+    jacobians,
+    normals::AbstractMatrix,
+    u::AbstractVector,
+    v::AbstractVector,
+    intrinsics::AbstractVector,
+    R_mean::AbstractMatrix,
+    t_mean::AbstractVector,
+    R_rel::AbstractMatrix,
+    t_rel::AbstractVector,
+    parameter_sigmas::AbstractVector;
+    parameter_names::AbstractVector{String},
+    plane_coordinate::Real = 0.0,
+)
+    length(parameter_names) == 15 ||
+        throw(ArgumentError("Exactly 15 camera parameter names are required."))
+    length(parameter_sigmas) == 15 ||
+        throw(ArgumentError("parameter_sigmas must contain 15 values."))
+    all(x -> isfinite(x) && x >= 0, parameter_sigmas) ||
+        throw(ArgumentError("Parameter sigma values must be finite and nonnegative."))
+    n = length(u)
+    size(normals) == (n, 2) ||
+        throw(ArgumentError("Normals must have size (length(u), 2)."))
+    size(jacobians.J_intrinsics) == (2n, 9) ||
+        throw(ArgumentError("J_intrinsics has the wrong size."))
+    size(jacobians.J_extrinsics) == (2n, 6) ||
+        throw(ArgumentError("J_extrinsics has the wrong size."))
+
+    J_all = hcat(jacobians.J_intrinsics, jacobians.J_extrinsics)
+    reference_parameters = vcat(Float64.(intrinsics), zeros(6), 0.0)
+    reference_r, reference_z = jacobians.coordinates[1:2:end],
+                               jacobians.coordinates[2:2:end]
+    reference_apex = apex_radius_measure(reference_r, reference_z)
+
+    mean_abs_um = Float64[]
+    rms_um = Float64[]
+    normal_min_um = Float64[]
+    normal_max_um = Float64[]
+    apex_change_um = Float64[]
+    check_a = Float64[]
+    check_b = Float64[]
+
+    for parameter_index in 1:15
+        sigma = parameter_sigmas[parameter_index]
+        exact_normal_derivative = Vector{Float64}(undef, n)
+        for i in 1:n
+            exact_normal_derivative[i] =
+                dot(normals[i, :],
+                    J_all[2i-1:2i, parameter_index])
+        end
+
+        exact_normal_sigma = 1000 .* sigma .* exact_normal_derivative
+        push!(mean_abs_um, mean(abs.(exact_normal_sigma)))
+        push!(rms_um, sqrt(mean(abs2.(exact_normal_sigma))))
+        push!(normal_min_um, minimum(exact_normal_sigma))
+        push!(normal_max_um, maximum(exact_normal_sigma))
+
+        central_apex_change = NaN
+        if sigma > 0
+            exact_parameters = copy(reference_parameters)
+            exact_parameters[parameter_index] -= sigma
+            minus_r, minus_z = inverse_project_camtodrop(
+                u, v, exact_parameters, R_mean, t_mean, R_rel, t_rel;
+                plane_coordinate=plane_coordinate,
+                reference_parameters=reference_parameters,
+                reference_pixels=reduce(vcat, ([u[i], v[i]] for i in eachindex(u, v))),
+            )
+            exact_parameters[parameter_index] += 2sigma
+            plus_r, plus_z = inverse_project_camtodrop(
+                u, v, exact_parameters, R_mean, t_mean, R_rel, t_rel;
+                plane_coordinate=plane_coordinate,
+                reference_parameters=reference_parameters,
+                reference_pixels=reduce(vcat, ([u[i], v[i]] for i in eachindex(u, v))),
+            )
+            central_apex_change =
+                1000 * (apex_radius_measure(plus_r, plus_z) -
+                        apex_radius_measure(minus_r, minus_z)) / 2
+
+            small_step = 0.01 * sigma
+            exact_parameters[parameter_index] = reference_parameters[parameter_index] - small_step
+            small_minus_r, small_minus_z = inverse_project_camtodrop(
+                u, v, exact_parameters, R_mean, t_mean, R_rel, t_rel;
+                plane_coordinate=plane_coordinate,
+                reference_parameters=reference_parameters,
+                reference_pixels=reduce(vcat, ([u[i], v[i]] for i in eachindex(u, v))),
+            )
+            exact_parameters[parameter_index] = reference_parameters[parameter_index] + small_step
+            small_plus_r, small_plus_z = inverse_project_camtodrop(
+                u, v, exact_parameters, R_mean, t_mean, R_rel, t_rel;
+                plane_coordinate=plane_coordinate,
+                reference_parameters=reference_parameters,
+                reference_pixels=reduce(vcat, ([u[i], v[i]] for i in eachindex(u, v))),
+            )
+            small_normal_derivative = Vector{Float64}(undef, n)
+            for i in 1:n
+                dr = small_plus_r[i] - small_minus_r[i]
+                dz = small_plus_z[i] - small_minus_z[i]
+                small_normal_derivative[i] =
+                    1000 * ((dr * normals[i, 1] + dz * normals[i, 2]) /
+                            (2small_step))
+            end
+
+            exact_normal_derivative_um = 1000 .* exact_normal_derivative
+            small_rms = sqrt(mean(abs2.(small_normal_derivative)))
+            exact_rms = sqrt(mean(abs2.(exact_normal_derivative_um)))
+            push!(check_a, exact_rms > eps(Float64) ? small_rms / exact_rms : NaN)
+
+            one_sigma_normal_change = Vector{Float64}(undef, n)
+            for i in 1:n
+                dr = plus_r[i] - minus_r[i]
+                dz = plus_z[i] - minus_z[i]
+                one_sigma_normal_change[i] =
+                    1000 * (dr * normals[i, 1] + dz * normals[i, 2]) / 2
+            end
+            exact_sigma_rms = sqrt(mean(abs2.(exact_normal_sigma)))
+            finite_sigma_rms = sqrt(mean(abs2.(one_sigma_normal_change)))
+            push!(check_b, exact_sigma_rms > eps(Float64) ?
+                  finite_sigma_rms / exact_sigma_rms : NaN)
+        else
+            push!(check_a, NaN)
+            push!(check_b, NaN)
+        end
+        push!(apex_change_um, central_apex_change)
+    end
+
+    return (
+        parameter_names=collect(String, parameter_names),
+        sigma=collect(Float64, parameter_sigmas),
+        mean_abs_normal_um=mean_abs_um,
+        rms_normal_um=rms_um,
+        normal_min_um=normal_min_um,
+        normal_max_um=normal_max_um,
+        apex_radius_change_um=apex_change_um,
+        check_a_ratio=check_a,
+        check_b_ratio=check_b,
+    )
 end
 
 """
