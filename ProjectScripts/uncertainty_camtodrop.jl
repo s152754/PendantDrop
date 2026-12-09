@@ -31,6 +31,7 @@ const CORNER_RESULTS_FILE = joinpath(
     EXTRINSIC_DIR, "aruco_corner_results_$(ZOOM_LEVEL)_camtodrop.jld2",
 )
 const OUTPUT_DIR = joinpath(EXTRINSIC_DIR, "camtodrop_uncertainty")
+const PRESENTATION_OUTPUT_DIR = joinpath(PROJECT_ROOT, "docs", "figures", "presentation")
 const OUTPUT_FILE = joinpath(OUTPUT_DIR, "uncertainty_camtodrop.jld2")
 const OBSERVED_OUTPUT_FILE = joinpath(
     OUTPUT_DIR, "uncertainty_camtodrop_observed.jld2",
@@ -341,6 +342,162 @@ function main()
     joint_camera_normal_sigma = UQ.normal_sigmas(Σ_joint_camera_mc, normals)
     joint_total_normal_sigma = UQ.normal_sigmas(Σ_total_joint, normals)
     pixel_normal_sigma = UQ.normal_sigmas(terms.pixel, normals)
+
+    parameter_names = String[
+        "fx", "fy", "cx", "cy", "k1", "k2", "p1", "p2", "k3",
+        "rx", "ry", "rz", "tx", "ty", "tz",
+    ]
+    joint_pose_sigma = vcat(
+        vec(std(joint_pose_increments[:, 1:3]; dims=1)),
+        vec(std(joint_pose_increments[:, 4:6]; dims=1)),
+    )
+    parameter_sigmas = vcat(
+        sqrt.(diag(Σ_intrinsics)),
+        joint_pose_sigma,
+    )
+    camera_parameter_sensitivity = UQ.camera_parameter_sensitivity(
+        jacobians, normals, contour_u, contour_v, intrinsics,
+        R_mean, t_mean, R_rel, T_REL_MM, parameter_sigmas;
+        parameter_names=parameter_names,
+        plane_coordinate=PLANE_COORDINATE_MM,
+    )
+
+    mkpath(PRESENTATION_OUTPUT_DIR)
+    sensitivity_csv = joinpath(PRESENTATION_OUTPUT_DIR, "camera_parameter_sensitivity.csv")
+    open(sensitivity_csv, "w") do io
+        println(io,
+            "parameter,sigma,sigma_unit,mean_absolute_normal_displacement_um,rms_normal_displacement_um,normal_min_um,normal_max_um,apex_radius_change_um,check_A_ratio,check_B_ratio,contribution_note")
+        for i in eachindex(parameter_names)
+            sigma_unit = i <= 9 ? "intrinsic unit" :
+                         i <= 12 ? "rad" : "mm"
+            println(io, join([
+                parameter_names[i],
+                @sprintf("%.10g", camera_parameter_sensitivity.sigma[i]),
+                sigma_unit,
+                @sprintf("%.10g", camera_parameter_sensitivity.mean_abs_normal_um[i]),
+                @sprintf("%.10g", camera_parameter_sensitivity.rms_normal_um[i]),
+                @sprintf("%.10g", camera_parameter_sensitivity.normal_min_um[i]),
+                @sprintf("%.10g", camera_parameter_sensitivity.normal_max_um[i]),
+                @sprintf("%.10g", camera_parameter_sensitivity.apex_radius_change_um[i]),
+                @sprintf("%.10g", camera_parameter_sensitivity.check_a_ratio[i]),
+                @sprintf("%.10g", camera_parameter_sensitivity.check_b_ratio[i]),
+                "per-parameter contributions ignore correlations and do not add to joint uncertainty",
+            ], ","))
+        end
+    end
+
+    order = sortperm(camera_parameter_sensitivity.mean_abs_normal_um; rev=true)
+    sensitivity_plot = bar(
+        parameter_names[order],
+        camera_parameter_sensitivity.mean_abs_normal_um[order];
+        title="Per-parameter 1σ contour sensitivity",
+        ylabel="Mean absolute normal displacement (µm)",
+        legend=false,
+        xrotation=45,
+    )
+    plot!(sensitivity_plot,
+        title="Per-parameter 1σ contour sensitivity — contributions ignore correlations",
+    )
+    savefig(sensitivity_plot, joinpath(PRESENTATION_OUTPUT_DIR, "camera_parameter_sensitivity.png"))
+
+    grouped_sensitivity = UQ.grouped_camera_sensitivity(
+        jacobians, normals, contour_u, contour_v, intrinsics,
+        Σ_intrinsics, Σ_ext_full,
+        fitted_corners, K, dist_nominal, R_mean, t_mean,
+        R_rel, T_REL_MM, MARKER_LENGTH_MM;
+        plane_coordinate=PLANE_COORDINATE_MM,
+    )
+
+    grouped_csv = joinpath(PRESENTATION_OUTPUT_DIR, "sensitivity_grouped.csv")
+    open(grouped_csv, "w") do io
+        println(io,
+            "source,pose_fixed_mean_absolute_normal_um,pose_fixed_min_normal_um,pose_fixed_max_normal_um,pose_refitted_mean_absolute_normal_um,pose_refitted_min_normal_um,pose_refitted_max_normal_um,pose_fixed_check_b_ratio")
+        for row in grouped_sensitivity
+            println(io, join([
+                row.source,
+                @sprintf("%.10g", row.pose_fixed_mean_um),
+                @sprintf("%.10g", row.pose_fixed_min_um),
+                @sprintf("%.10g", row.pose_fixed_max_um),
+                @sprintf("%.10g", row.pose_refitted_mean_um),
+                @sprintf("%.10g", row.pose_refitted_min_um),
+                @sprintf("%.10g", row.pose_refitted_max_um),
+                isfinite(row.pose_fixed_check_b) ?
+                    @sprintf("%.10g", row.pose_fixed_check_b) : "—",
+            ], ","))
+        end
+    end
+
+    summary_csv = joinpath(PRESENTATION_OUTPUT_DIR, "summary_uncertainty_means.csv")
+    summary_lines = isfile(summary_csv) ? readlines(summary_csv) : String[]
+    reference_names = Set([
+        "edge_noise_0.3px",
+        "joint_camera_total",
+        "joint_camera_plus_edge",
+        "root_sum_square_refitted_bars_plus_corner",
+    ])
+    kept_summary_lines = isempty(summary_lines) ? String[] :
+        vcat(summary_lines[1:1],
+             [line for line in summary_lines[2:end]
+              if !any(startswith(line, name * ",") for name in reference_names)])
+    open(summary_csv, "w") do io
+        for line in kept_summary_lines
+            println(io, line)
+        end
+        for (name, values) in (
+            ("edge_noise_0.3px", 1000 .* pixel_normal_sigma),
+            ("joint_camera_total", 1000 .* joint_camera_normal_sigma),
+            ("joint_camera_plus_edge", 1000 .* joint_total_normal_sigma),
+        )
+            println(io, join([
+                name,
+                @sprintf("%.10g", mean(values)),
+                @sprintf("%.10g", minimum(values)),
+                @sprintf("%.10g", maximum(values)),
+                "mean and contour range of normal sigma",
+            ], ","))
+        end
+        refitted_bars = [
+            row.pose_refitted_mean_um for row in grouped_sensitivity
+            if row.source != "aruco_corner_noise"
+        ]
+        corner_bar = only(
+            row.pose_refitted_mean_um for row in grouped_sensitivity
+            if row.source == "aruco_corner_noise"
+        )
+        rss_refitted_and_corner_um =
+            sqrt(sum(x -> x^2, vcat(refitted_bars, corner_bar)))
+        println(io, join([
+            "root_sum_square_refitted_bars_plus_corner",
+            @sprintf("%.10g", rss_refitted_and_corner_um),
+            "—",
+            "—",
+            "mean-value RSS consistency check; ignores correlations between groups",
+        ], ","))
+    end
+
+    grouped_order = sortperm([
+        max(row.pose_fixed_mean_um, row.pose_refitted_mean_um)
+        for row in grouped_sensitivity
+    ]; rev=true)
+    ordered_rows = grouped_sensitivity[grouped_order]
+    edge_reference_um = 1000 * median(pixel_normal_sigma)
+    paired_plot = bar(
+        [row.source for row in ordered_rows],
+        hcat(
+            [row.pose_fixed_mean_um for row in ordered_rows],
+            [row.pose_refitted_mean_um for row in ordered_rows],
+        );
+        title="Grouped camera sensitivity; per-source contributions ignore correlations",
+        ylabel="Mean absolute normal displacement (µm)",
+        label=["pose fixed" "pose re-fitted"],
+        legend=:outertop,
+        xrotation=25,
+    )
+    hline!(paired_plot, [edge_reference_um];
+        label="edge noise, 0.3 px",
+        linestyle=:dash,
+    )
+    savefig(paired_plot, joinpath(PRESENTATION_OUTPUT_DIR, "sensitivity_grouped.png"))
     shared_corner_shift_assessment = UQ.shared_corner_shift_sensitivity(
         fitted_corners, K, dist, MARKER_LENGTH_MM,
         contour_u, contour_v, intrinsics, R_rel, T_REL_MM,
@@ -627,6 +784,8 @@ function main()
             joint_pose_increments,
             independent_contour_samples=linear_samples,
             joint_contour_samples=joint_samples,
+            camera_parameter_sensitivity=camera_parameter_sensitivity,
+            grouped_camera_sensitivity=grouped_sensitivity,
         )
         println("\nSaved virtual contour and covariance results: $OUTPUT_FILE")
     else

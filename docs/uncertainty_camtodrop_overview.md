@@ -19,6 +19,16 @@ standard deviations are 0.02574 mm (joint) and 0.09968 mm (independent).
 After the helper move, the regenerated analysis output matches the pre-move
 backup exactly across all 50 JLD2 keys and values.
 
+### Legacy sensitivity script
+
+`src/sensitivityanalysis.jl` is retained for other forward-projection uses. It
+operates in the `Model.ForwardModel` image-projection direction and historically
+perturbs camera extrinsic rotations using Euler angles. It is not used for the
+camera-uncertainty sensitivity table or figure. The cam-to-drop sensitivity
+results use `camtodrop_jacobians` from `src/camera_uncertainties.jl`, which
+inverse-projects fixed virtual pixels in the model plane and uses right
+perturbations for extrinsic rotations.
+
 ## 2. Theory and models
 
 ### Projection and frames

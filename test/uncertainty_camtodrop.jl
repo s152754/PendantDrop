@@ -114,6 +114,95 @@ const CAM = Model.Camera
     @test minimum(eigvals(Symmetric(covariance))) >= -1e-10
 end
 
+@testset "Per-parameter camera sensitivity helper" begin
+    intrinsics = Float64[800.0, 810.0, 320.0, 240.0,
+                         0.01, -0.001, 0.0002, -0.0001, 0.0001]
+    R_mean = Matrix{Float64}(I, 3, 3)
+    t_mean = Float64[10.0, -3.0, 500.0]
+    R_rel = CAM.getRrel_fn(0.0, 0.0, 0.0)
+    t_rel = Float64[1.0, -0.5, 2.0]
+    r = Float64[-1.0, 0.0, 1.0]
+    z = Float64[-0.5, 0.5, 1.0]
+    u, v, _ = UQ.forward_project_camtodrop(
+        r, z, vcat(intrinsics, zeros(6), 0.0),
+        R_mean, t_mean, R_rel, t_rel; plane_coordinate=0.0,
+    )
+    jacobians = UQ.camtodrop_jacobians(
+        u, v, intrinsics, R_mean, t_mean, R_rel, t_rel;
+        plane_coordinate=0.0,
+    )
+    normals = UQ.contour_normals(
+        jacobians.coordinates[1:2:end],
+        jacobians.coordinates[2:2:end],
+    )
+    parameter_names = String[
+        "fx","fy","cx","cy","k1","k2","p1","p2","k3",
+        "rx","ry","rz","tx","ty","tz",
+    ]
+    parameter_sigmas = Float64[
+        4.0, 4.0, 3.5, 3.4, 0.006, 0.07, 0.0002, 0.0002, 0.2,
+        0.005, 0.005, 0.0008, 0.007, 0.027, 0.045,
+    ]
+    sensitivity = UQ.camera_parameter_sensitivity(
+        jacobians, normals, u, v, intrinsics, R_mean, t_mean,
+        R_rel, t_rel, parameter_sigmas;
+        parameter_names=parameter_names,
+        plane_coordinate=0.0,
+    )
+
+    @test length(sensitivity.mean_abs_normal_um) == 15
+    @test length(sensitivity.rms_normal_um) == 15
+    @test all(isfinite, sensitivity.mean_abs_normal_um)
+    @test all(isfinite, sensitivity.rms_normal_um)
+    @test all(isfinite, sensitivity.check_a_ratio)
+    @test all(isfinite, sensitivity.check_b_ratio)
+    @test all(r -> isapprox(r, 1.0; atol=1e-1), sensitivity.check_a_ratio)
+    @test all(r -> isapprox(r, 1.0; atol=2e-1), sensitivity.check_b_ratio)
+end
+
+@testset "Grouped camera sensitivity helper" begin
+    intrinsics = Float64[800.0, 810.0, 320.0, 240.0,
+                         0.01, -0.001, 0.0002, -0.0001, 0.0001]
+    R_mean = Matrix{Float64}(I, 3, 3)
+    t_mean = Float64[10.0, -3.0, 500.0]
+    R_rel = CAM.getRrel_fn(0.0, 0.0, 0.0)
+    t_rel = Float64[1.0, -0.5, 2.0]
+    r = Float64[-1.0, 0.0, 1.0]
+    z = Float64[-0.5, 0.5, 1.0]
+    u, v, _ = UQ.forward_project_camtodrop(
+        r, z, vcat(intrinsics, zeros(6), 0.0),
+        R_mean, t_mean, R_rel, t_rel; plane_coordinate=0.0,
+    )
+    jacobians = UQ.camtodrop_jacobians(
+        u, v, intrinsics, R_mean, t_mean, R_rel, t_rel;
+        plane_coordinate=0.0,
+    )
+    normals = UQ.contour_normals(
+        jacobians.coordinates[1:2:end],
+        jacobians.coordinates[2:2:end],
+    )
+    Σ_intrinsics = Matrix(Diagonal(Float64[4.0,4.0,3.5,3.4,
+                                           0.006,0.07,0.0002,0.0002,0.2].^2))
+    Σ_fixed_pose = Matrix(Diagonal(fill(1e-4, 6)))
+    corners = Float64[
+        312 248
+        328 248
+        328 232
+        312 232
+    ]
+    rows = UQ.grouped_camera_sensitivity(
+        jacobians, normals, u, v, intrinsics, Σ_intrinsics, Σ_fixed_pose,
+        corners, Matrix{Float64}(I,3,3), zeros(5),
+        R_mean, t_mean, R_rel, t_rel, 10.0; plane_coordinate=0.0,
+    )
+    @test length(rows) == 6
+    @test rows[1].source == "focal_length"
+    @test rows[end].source == "aruco_corner_noise"
+    @test rows[end].pose_fixed_mean_um == 0.0
+    @test all(row -> isfinite(row.pose_fixed_mean_um) &&
+                     isfinite(row.pose_refitted_mean_um), rows)
+end
+
 @testset "Implicit undistortion derivative" begin
     distortion = Float64[0.02, -0.003, 0.001, -0.002, 0.0004]
     xd, yd = 0.2, -0.14
